@@ -7,7 +7,7 @@ from camera.capture import Camera
 BASE_IP = "192.168.1.10"   # CHANGE to base laptop IP
 PORT = 6000
 
-MAX_PACKET = 60000
+MAX_PACKET = 4096
 
 cam = Camera()
 
@@ -22,10 +22,11 @@ while True:
     if frame is None:
         continue
 
-    # compress frame
-    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    # resize and compress frame to reduce bandwidth and fix lag
+    frame = cv2.resize(frame, (640, 480))
+    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
 
-    data = pickle.dumps(buffer)
+    data = buffer.tobytes()
 
     size = len(data)
 
