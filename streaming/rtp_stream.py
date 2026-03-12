@@ -7,16 +7,16 @@ from camera.capture import Camera
 BASE_IP = "192.168.1.10"   # CHANGE to base laptop IP
 PORT = 6000
 
-MAX_PACKET = 4096
+# UDP has a safe theoretical max of ~65kb per packet, dropping larger frames prevents WinError 10040
+MAX_DATAGRAM_SIZE = 65000
 
 cam = Camera()
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-print("Streaming started...")
+print(f"Streaming started to {BASE_IP}:{PORT}...")
 
 while True:
-
     frame = cam.get_frame()
 
     if frame is None:
@@ -28,12 +28,11 @@ while True:
 
     data = buffer.tobytes()
 
-    size = len(data)
-
-    # send frame size first
-    sock.sendto(struct.pack("Q", size), (BASE_IP, PORT))
-
-    # send frame in chunks
-    for i in range(0, size, MAX_PACKET):
-        chunk = data[i:i + MAX_PACKET]
-        sock.sendto(chunk, (BASE_IP, PORT))
+    # Send frame as a single datagram if it fits
+    if len(data) <= MAX_DATAGRAM_SIZE:
+        try:
+            sock.sendto(data, (BASE_IP, PORT))
+        except Exception as e:
+            print(f"UDP send error: {e}")
+    else:
+        print(f"Frame dropped: too large ({len(data)} bytes)")

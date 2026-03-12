@@ -5,38 +5,27 @@ import struct
 import numpy as np
 
 PORT = 6000
-MAX_PACKET = 60000
+MAX_DATAGRAM_SIZE = 65536
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("0.0.0.0", PORT))
 
-print("Waiting for stream...")
+print(f"Waiting for stream on port {PORT}...")
 
 while True:
-
-    # receive frame size
-    packed_size, addr = sock.recvfrom(MAX_PACKET)
-    if len(packed_size) != 8:
-        continue
-    frame_size = struct.unpack("Q", packed_size)[0]
-
-    if frame_size > 5000000:
-        continue
-
-    data = b""
-
-    while len(data) < frame_size:
-        packet, _ = sock.recvfrom(MAX_PACKET)
-        data += packet
-
     try:
-        # Decode the raw byte string as a numpy array without unpickling
-        frame = np.frombuffer(data, dtype=np.uint8)
+        # Receive an entire JPEG frame in one datagram
+        packet, addr = sock.recvfrom(MAX_DATAGRAM_SIZE)
+        
+        # Decode the raw byte string as a numpy array
+        frame = np.frombuffer(packet, dtype=np.uint8)
         img = cv2.imdecode(frame, cv2.IMREAD_COLOR)
+        
         if img is not None:
             cv2.imshow(f"Camera {addr[0]}", img)
+            
     except Exception as e:
-        # Ignore corrupted frames due to UDP packet loss
+        # Ignore corrupted frames or socket errors
         pass
 
     if cv2.waitKey(1) == 27:
