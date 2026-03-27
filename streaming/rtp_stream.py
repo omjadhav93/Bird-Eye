@@ -123,14 +123,9 @@ while True:
                     color,
                     2)
 
-    # Encode and send
-    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
-    data = buffer.tobytes()
-
-    if len(data) <= MAX_DATAGRAM_SIZE:
-        try:
-            sock.sendto(data, (BASE_IP, PORT))
-        except Exception as e:
-            print(f"UDP send error: {e}")
-    else:
-        print(f"Frame dropped: too large ({len(data)} bytes)")
+    # Write raw frame to FFmpeg encoder
+    try:
+        ffmpeg.stdin.write(frame.tobytes())
+    except Exception as e:
+        print(f"FFmpeg write error: {e}")
+        break
