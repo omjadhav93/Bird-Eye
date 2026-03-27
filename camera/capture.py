@@ -2,7 +2,7 @@ import cv2
 
 class Camera:
 
-    def __init__(self, device="rtsp://100.83.170.66:8080/h264_pcm.sdp"):
+    def __init__(self, device=1):
         self.cap = cv2.VideoCapture(device)
 
     def get_frame(self):
