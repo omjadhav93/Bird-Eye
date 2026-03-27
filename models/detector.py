@@ -1,8 +1,13 @@
 from ultralytics import YOLO
 
 class ObjectDetector:
-    def __init__(self, model_path="yolov8n.pt"):
-        self.model = YOLO(model_path)
+    def __init__(self):
+        self.model = YOLO("yolov8n.pt")
+
+        self.allowed_classes = [
+            "person", "car", "truck", "bus",
+            "motorbike", "dog", "cat"
+        ]
 
     def detect(self, frame):
         results = self.model(frame, verbose=False)[0]
@@ -11,13 +16,16 @@ class ObjectDetector:
 
         for box in results.boxes:
             cls = int(box.cls[0])
-            conf = float(box.conf[0])
-            name = results.names[cls]
+            label = results.names[cls]
 
+            if label not in self.allowed_classes:
+                continue
+
+            conf = float(box.conf[0])
             x1, y1, x2, y2 = map(int, box.xyxy[0])
 
             detections.append({
-                "label": name,
+                "label": label,
                 "confidence": conf,
                 "bbox": (x1, y1, x2, y2)
             })
