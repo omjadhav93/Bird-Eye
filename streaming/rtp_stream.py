@@ -20,7 +20,7 @@ from control.config import (
     DETECTION_INTERVAL, FACE_INTERVAL,
 )
 
-BASE_IP = "10.242.79.189"
+BASE_IP = "10.242.79.57"
 PORT    = 6000
 
 cam       = Camera()
