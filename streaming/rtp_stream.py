@@ -10,7 +10,7 @@ from camera.capture import Camera
 from models.detector import ObjectDetector
 from models.face_auth import FaceAuthenticator
 
-BASE_IP = "10.242.79.189"
+BASE_IP = "10.242.79.57"
 PORT = 6000
 
 KEY = b'12345678901234567890123456789012'  # 32 bytes (AES-256)

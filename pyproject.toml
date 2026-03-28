@@ -9,5 +9,6 @@ dependencies = [
     "deepface>=0.0.99",
     "opencv-python>=4.13.0.92",
     "pycryptodome>=3.23.0",
+    "tf-keras>=2.21.0",
     "ultralytics>=8.4.30",
 ]
