@@ -1,9 +1,13 @@
 import cv2
 
+import os
+
 class Camera:
 
-    def __init__(self, device=1):
-        self.cap = cv2.VideoCapture(device, cv2.CAP_FFMPEG)
+    def __init__(self, device=None):
+        if device is None:
+            device = os.path.join(os.path.dirname(__file__), "uri138.mp4")
+        self.cap = cv2.VideoCapture(device)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     def get_frame(self):
