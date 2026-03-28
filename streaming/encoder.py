@@ -43,6 +43,7 @@ class RTPEncoder:
             '-c:v', 'libx264',
             '-preset', 'ultrafast',
             '-tune', 'zerolatency',
+            '-crf', '18',
             '-f', 'mpegts',
             'pipe:1'
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -54,13 +55,18 @@ class RTPEncoder:
         print(f"[RTPEncoder] Streaming to {host}:{port}")
 
     def _send_loop(self) -> None:
+        first_send = True
         while True:
             raw = self._ffmpeg.stdout.read(1024)
             if not raw:
+                print("[DEBUG] FFmpeg produced NO data. Encoder send loop exiting!")
                 break
             packet = struct.pack('!Q', self._seq) + _encrypt_chunk(raw)
             try:
                 self._sock.sendto(packet, (self.host, self.port))
+                if first_send:
+                    print(f"[DEBUG] Successfully transmitted first UDP packet to {self.host}:{self.port}!")
+                    first_send = False
             except Exception as e:
                 print(f"[RTPEncoder] UDP send error: {e}")
             self._seq += 1
