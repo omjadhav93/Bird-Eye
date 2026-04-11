@@ -11,3 +11,6 @@ camera/uri201.mp4
 **/species_profiles/**
 !**/species_profiles/
 !**/species_profiles/.gitkeep
+**/models/**
+!**/models/
+!**/models/.gitkeep

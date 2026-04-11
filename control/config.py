@@ -1,36 +1,51 @@
-# ─────────────────────────────────────────────────────────────
-# control/config.py
-# All tunable constants for the bird brain / control layer.
-# ─────────────────────────────────────────────────────────────
+"""
+control/config.py — Bird-Eye Ornithopter Configuration
 
-# ── Frame dimensions ──────────────────────────────────────────
-FRAME_W: int = 640
-FRAME_H: int = 480
+Phase 0: Core camera/stream/flight constants
+Phase 1: Bio-mimicry species + DMP directory
+Phase 2: Terrain CNN model directory + inference params
+"""
 
-# ── PD Control gains ─────────────────────────────────────────
-Kx: float = 1.0   # roll gain  (left / right)
-Ky: float = 1.0   # pitch gain (forward / back)
-Kz: float = 0.3   # yaw gain   (optional turning toward target)
+from pathlib import Path
 
-# ── Throttle presets ─────────────────────────────────────────
-THROTTLE_NORMAL:  float = 0.6   # cruise (track mode)
-THROTTLE_SEARCH:  float = 0.3   # slow patrol (search mode)
-THROTTLE_SAFE:    float = 0.4   # cautious
-THROTTLE_RETREAT: float = 0.8   # NEW: climb hard to escape multi-object zone
-                                 # BUG FIX: avoid_and_monitor used THROTTLE_SAFE
-                                 # which kept the bird at the same altitude.
+# ─────────────────────────────────────────────────────────────────────────────
+# Paths
+# ─────────────────────────────────────────────────────────────────────────────
 
-# ── Search behaviour ─────────────────────────────────────────
-SEARCH_YAW: float = 0.2
+ROOT_DIR      = Path(__file__).resolve().parent.parent   # Bird-Eye/
+BIOMIMICRY_DIR = str(ROOT_DIR / "biomimicry")
+TERRAIN_CNN_DIR = str(ROOT_DIR / "terrain_cnn")
 
-# ── Dead-zone thresholds (normalised −1 … +1) ────────────────
-DEAD_ZONE_X: float = 0.05
-DEAD_ZONE_Y: float = 0.05
+# ─────────────────────────────────────────────────────────────────────────────
+# Camera / Stream
+# ─────────────────────────────────────────────────────────────────────────────
 
-# ── Target priority scoring weights ──────────────────────────
-PROXIMITY_W: float = 0.3
-SIZE_W:      float = 0.2
+FRAME_W = 640
+FRAME_H = 480
+FPS     = 30
 
-# ── Detection cadence (every N frames) ───────────────────────
-DETECTION_INTERVAL: int = 5
-FACE_INTERVAL:      int = 5
+# ─────────────────────────────────────────────────────────────────────────────
+# Flight Control
+# ─────────────────────────────────────────────────────────────────────────────
+
+THROTTLE_SAFE    = 0.5    # hover
+THROTTLE_CRUISE  = 0.65   # active tracking
+THROTTLE_RETREAT = 0.8    # avoidance climb
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 1 — Bio-mimicry
+# ─────────────────────────────────────────────────────────────────────────────
+
+SPECIES         = "eagle"    # change per-device before deployment
+                              # options: "eagle", "vulture", "crow"
+DEFAULT_TERRAIN = "desert"   # fallback before CNN classifies first frame
+WING_CONTROL_HZ = 200        # servo update rate (Hz)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 2 — Terrain CNN
+# ─────────────────────────────────────────────────────────────────────────────
+
+TERRAIN_CNN_MODEL_DIR   = str(ROOT_DIR / "terrain_cnn" / "models")
+TERRAIN_INFERENCE_HZ    = 5       # how often to classify (Hz)
+TERRAIN_CONF_THRESHOLD  = 0.65    # below this confidence, keep current terrain
+TERRAIN_SMOOTHING_FRAMES = 5      # temporal averaging window
