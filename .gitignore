@@ -2,3 +2,12 @@
 __pycache__/
 camera/uri138.mp4
 camera/uri201.mp4
+**/validation/**
+!**/validation/
+!**/validation/.gitkeep
+**/data/**
+!**/data/
+!**/data/.gitkeep
+**/species_profiles/**
+!**/species_profiles/
+!**/species_profiles/.gitkeep
