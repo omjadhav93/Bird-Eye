@@ -24,8 +24,8 @@ import csv
 from typing import Tuple
 
 CLASSES   = ["desert", "mountain", "forest"]
-IMG_SIZE  = 224   
-N_TRAIN   = 300  
+IMG_SIZE  = 224   # MobileNetV3 standard input
+N_TRAIN   = 300   # per class
 N_VAL     = 60
 N_TEST    = 60
 SEED      = 42

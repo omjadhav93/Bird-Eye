@@ -13,5 +13,4 @@ dependencies = [
     "scikit-learn>=1.7.2",
     "tf-keras>=2.21.0",
     "ultralytics>=8.4.30",
-    "whisper>=1.1.10",
 ]
