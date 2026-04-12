@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 camera/uri138.mp4
+camera/uri201.mp4
 **/validation/**
 !**/validation/
 !**/validation/.gitkeep
@@ -10,3 +11,6 @@ camera/uri138.mp4
 **/species_profiles/**
 !**/species_profiles/
 !**/species_profiles/.gitkeep
+**/models/**
+!**/models/
+!**/models/.gitkeep

@@ -15,7 +15,7 @@ from control.config import (
 )
 
 BASE_IP = "10.242.79.57"
-PORT    = 6000
+PORT = 6000
 
 cam       = Camera()
 detector  = ObjectDetector()
