@@ -1,122 +1,67 @@
 """
-control/brain.py — Ornithopter Flight Brain  (Phase 1 + Phase 2 integrated)
+control/brain.py — Ornithopter Flight Brain  (Phase 1 + 2 + 3)
 
-Phase 1 additions: DMP-driven wing-beat generation per species/terrain
-Phase 2 additions: Real-time terrain classification → automatic profile swap
+Phase 3 changes:
+  - Static P-controller (roll = 0.4*err_x) REMOVED
+  - CPGNetwork replaces all roll/pitch attitude control
+  - ActuatorLayer replaces direct servo command dicts
+  - Wing commands come from CPG (not WingCommandGenerator — removed)
+  - One unified tick() call produces all actuator PWM outputs
 
-Integration summary:
-  camera frame → TerrainClassifier (5 Hz) → terrain label
-  terrain label → pattern_library.load_profile() → RhythmicDMP + HopfOscillator
-  DMP.rollout(dt) → left/right wing servo commands at 200 Hz
-  existing brain logic (target tracking, avoidance) unchanged
-
-New public methods:
-  brain.swap_dmp_profile(terrain)   — called automatically on terrain change
-  brain.get_wing_commands(dt)       — returns (left_angle_deg, right_angle_deg)
-  brain.terrain_status()            — dict for telemetry/logging
+Control loop (200 Hz):
+  1. brain.tick(frame, detections, imu_accel, dt)
+       │
+       ├─ [5 Hz]  TerrainClassifier.update(frame)
+       │               → terrain changed? → swap_dmp_profile()
+       │
+       ├─ [200 Hz] compute target errors from detections
+       │
+       ├─ [200 Hz] CPGNetwork.step(dt, err_x, err_y, turbulence)
+       │               → roll, pitch, wing_left_deg, wing_right_deg
+       │
+       └─ [200 Hz] ActuatorLayer.update(cpg_output, yaw_cmd, dt)
+                       → {channel: pwm_µs}  → hardware
 """
 
 import sys
-import os
 import numpy as np
 from pathlib import Path
-from typing import Optional, Tuple, Dict
+from typing import Optional, Tuple, Dict, List
 
-# ── Path setup so brain.py can import sibling packages ───────────────────────
-_ROOT = Path(__file__).resolve().parent.parent   # Bird-Eye/
+# ── Path setup ────────────────────────────────────────────────────────────────
+_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "terrain_cnn"))
 sys.path.insert(0, str(_ROOT / "biomimicry"))
+sys.path.insert(0, str(_ROOT / "cpg"))
 
 from control.config import (
     FRAME_W, FRAME_H,
     THROTTLE_SAFE, THROTTLE_CRUISE, THROTTLE_RETREAT,
-    SPECIES, DEFAULT_TERRAIN,
-    BIOMIMICRY_DIR,
+    SPECIES, DEFAULT_TERRAIN, BIOMIMICRY_DIR,
+    WING_CONTROL_HZ,
 )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Lazy imports — only load heavy modules when needed
+# Lazy imports
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _import_cpg():
+    from cpg.cpg_network import CPGNetwork, FLIGHT_MODES
+    return CPGNetwork, FLIGHT_MODES
+
+def _import_actuator():
+    from cpg.actuator_layer import ActuatorLayer
+    return ActuatorLayer
 
 def _import_terrain_classifier():
     from terrain_cnn.terrain_classifier import TerrainClassifier
     return TerrainClassifier
 
-
 def _import_pattern_library():
     from biomimicry.pattern_library import load_profile
-    from biomimicry.dmp import RhythmicDMP, HopfOscillator
-    return load_profile, RhythmicDMP, HopfOscillator
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Wing Command Generator
-# ─────────────────────────────────────────────────────────────────────────────
-
-class WingCommandGenerator:
-    """
-    Wraps a loaded DMP profile and generates per-timestep wing angle commands.
-
-    At 200 Hz control rate:
-      - RhythmicDMP provides the wing-beat shape
-      - HopfOscillator entrains to actual wing-beat frequency
-      - Amplitude is modulated by flight mode (cruise / soar / burst)
-    """
-
-    MODES = {
-        "cruise":  {"amp_scale": 1.0, "freq_scale": 1.0},
-        "soar":    {"amp_scale": 0.15, "freq_scale": 0.5},   # near-glide
-        "burst":   {"amp_scale": 1.5, "freq_scale": 1.8},    # escape sprint
-        "landing": {"amp_scale": 0.6, "freq_scale": 0.7},
-    }
-
-    def __init__(self, profile: dict):
-        self._profile   = profile
-        self._rdmp_l    = profile["_rdmp_left"]
-        self._rdmp_r    = profile["_rdmp_right"]
-        self._hopf      = profile["_hopf"]
-        self._period    = float(1.0 / profile["flap_freq_hz"])
-        self._asym      = float(profile["wing_asymmetry"])
-        self._mode      = "cruise"
-        self._phase     = 0.0            # current phase in [0, 2π]
-        self._omega     = self._hopf.omega
-
-    def set_mode(self, mode: str) -> None:
-        assert mode in self.MODES, f"Unknown mode '{mode}'"
-        self._mode = mode
-
-    def step(self, dt: float) -> Tuple[float, float]:
-        """
-        Advance phase by dt, return (left_wing_deg, right_wing_deg).
-        Called at 200 Hz from the control loop.
-        """
-        params = self.MODES[self._mode]
-        amp_s  = params["amp_scale"]
-        freq_s = params["freq_scale"]
-
-        omega = self._omega * freq_s
-        self._phase = (self._phase + omega * dt) % (2 * np.pi)
-
-        # Left wing
-        amp_l   = self._rdmp_l.amplitude * amp_s
-        left_deg = amp_l * np.cos(self._phase) + self._rdmp_l.offset
-
-        # Right wing: phase-shifted by species asymmetry
-        phase_r  = (self._phase + self._asym * 2 * np.pi) % (2 * np.pi)
-        amp_r    = self._rdmp_r.amplitude * amp_s
-        right_deg = amp_r * np.cos(phase_r) + self._rdmp_r.offset
-
-        return float(left_deg), float(right_deg)
-
-    @property
-    def current_mode(self) -> str:
-        return self._mode
-
-    @property
-    def flap_freq_hz(self) -> float:
-        return self._profile["flap_freq_hz"]
+    return load_profile
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,222 +70,255 @@ class WingCommandGenerator:
 
 class Brain:
     """
-    Main ornithopter flight brain.
+    Ornithopter flight brain — Phase 1 + 2 + 3 integrated.
 
-    Integrates:
-      - Target tracking via YOLOv8 detections (existing logic)
-      - Terrain classification (Phase 2)
-      - Bio-mimetic wing-beat generation (Phase 1)
-      - Obstacle avoidance (existing)
+    Single entry point:
+        pwm_commands = brain.tick(frame_bgr, detections, imu_accel, dt)
+
+    All subsystems (terrain CNN, DMP profile, CPG, actuator) are managed
+    internally. Callers only need to provide sensor inputs and read PWM out.
     """
 
     def __init__(self):
-        # ── Existing state ────────────────────────────────────────────────
-        self.throttle      = THROTTLE_SAFE
-        self.roll          = 0.0
-        self.pitch         = 0.0
-        self.yaw           = 0.0
-        self.target_locked = False
-        self.target_box    = None
+        # ── Flight state ──────────────────────────────────────────────────
+        self.current_terrain = DEFAULT_TERRAIN
+        self.current_species = SPECIES
+        self.current_mode    = "cruise"
+        self.target_locked   = False
+        self.yaw_cmd         = 0.0
 
-        # ── Terrain & DMP state ───────────────────────────────────────────
-        self.current_terrain    = DEFAULT_TERRAIN
-        self.current_species    = SPECIES
-        self._wing_gen: Optional[WingCommandGenerator] = None
-        self._terrain_clf       = None     # lazy-loaded on first frame
+        # ── Subsystems (all lazy-loaded) ──────────────────────────────────
+        self._profile:     Optional[dict]   = None
+        self._cpg:         Optional[object] = None
+        self._actuator:    Optional[object] = None
+        self._terrain_clf: Optional[object] = None
 
-        # ── Load initial DMP profile ──────────────────────────────────────
-        self._load_dmp_profile(SPECIES, DEFAULT_TERRAIN)
+        # ── Load initial profile + build CPG ─────────────────────────────
+        self._load_profile_and_build_cpg(SPECIES, DEFAULT_TERRAIN)
 
         # ── Telemetry ─────────────────────────────────────────────────────
-        self._terrain_log       = []
-        self._wing_log          = []
+        self._tick_count      = 0
+        self._last_cpg_output: Dict = {}
+        self._last_pwm:        Dict = {}
 
-    # ── DMP Profile Management ────────────────────────────────────────────
+    # ─────────────────────────────────────────────────────────────────────
+    # Profile + CPG initialization
+    # ─────────────────────────────────────────────────────────────────────
 
-    def _load_dmp_profile(self, species: str, terrain: str) -> bool:
-        """Load DMP profile for given species × terrain. Returns True on success."""
+    def _load_profile_and_build_cpg(self, species: str,
+                                     terrain: str) -> bool:
         try:
-            load_profile, RhythmicDMP, HopfOscillator = _import_pattern_library()
+            load_profile = _import_pattern_library()
             profiles_dir = Path(BIOMIMICRY_DIR) / "species_profiles"
             profile = load_profile(species, terrain,
                                    profiles_dir=str(profiles_dir))
-            self._wing_gen = WingCommandGenerator(profile)
-            print(f"[Brain] DMP profile loaded: {species}/{terrain}  "
-                  f"({profile['flap_freq_hz']:.2f} Hz)")
+            self._profile = profile
+
+            CPGNetwork, _ = _import_cpg()
+            ActuatorLayer = _import_actuator()
+
+            if self._cpg is None:
+                self._cpg      = CPGNetwork(profile)
+                self._actuator = ActuatorLayer(profile=profile)
+                print(f"[Brain] CPG created: {species}/{terrain}  "
+                      f"{self._cpg.flap_freq_hz:.2f} Hz")
+            else:
+                self._cpg.update_profile(profile)
+                self._actuator._apply_profile_limits(profile)
+
+            self._cpg.set_mode(self.current_mode)
             return True
+
         except FileNotFoundError:
-            print(f"[Brain] WARN: No DMP profile for {species}/{terrain}. "
-                  f"Run biomimicry/run_phase1.py first.")
-            self._wing_gen = None
+            print(f"[Brain] WARN: No profile for {species}/{terrain}. "
+                  "Run biomimicry/run_phase1.py first.")
             return False
         except Exception as e:
-            print(f"[Brain] DMP load error: {e}")
-            self._wing_gen = None
+            print(f"[Brain] CPG init error: {e}")
+            import traceback; traceback.print_exc()
             return False
 
+    # ─────────────────────────────────────────────────────────────────────
+    # Terrain management (Phase 2)
+    # ─────────────────────────────────────────────────────────────────────
+
     def swap_dmp_profile(self, terrain: str) -> None:
-        """
-        Called by terrain classifier when terrain changes.
-        Swaps the active DMP profile without interrupting flight.
-        """
         if terrain == self.current_terrain:
             return
-        print(f"[Brain] Terrain change: {self.current_terrain} → {terrain}")
-        prev_mode = (self._wing_gen.current_mode
-                     if self._wing_gen else "cruise")
-        success = self._load_dmp_profile(self.current_species, terrain)
-        if success:
+        print(f"[Brain] Terrain: {self.current_terrain} → {terrain}")
+        if self._load_profile_and_build_cpg(self.current_species, terrain):
             self.current_terrain = terrain
-            # Restore flight mode across profile swap
-            if self._wing_gen:
-                self._wing_gen.set_mode(prev_mode)
-
-    # ── Terrain Classifier Integration ────────────────────────────────────
 
     def _ensure_terrain_classifier(self) -> None:
-        """Lazy-load terrain classifier on first camera frame."""
         if self._terrain_clf is not None:
             return
         try:
             TC = _import_terrain_classifier()
-            model_dir = Path(_ROOT) / "terrain_cnn" / "models"
+            model_dir = _ROOT / "terrain_cnn" / "models"
             self._terrain_clf = TC(model_dir=str(model_dir))
             print(f"[Brain] TerrainCNN loaded ({self._terrain_clf.backend})")
         except Exception as e:
             print(f"[Brain] TerrainCNN unavailable: {e}")
             self._terrain_clf = None
 
-    def update_terrain(self, frame_bgr: np.ndarray) -> Tuple[str, float]:
+    # ─────────────────────────────────────────────────────────────────────
+    # Flight mode
+    # ─────────────────────────────────────────────────────────────────────
+
+    def set_mode(self, mode: str) -> None:
+        if self._cpg and mode != self.current_mode:
+            self._cpg.set_mode(mode)
+            self.current_mode = mode
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Main tick — 200 Hz
+    # ─────────────────────────────────────────────────────────────────────
+
+    def tick(self,
+             frame_bgr:  Optional[np.ndarray],
+             detections: List,
+             imu_accel:  float = 0.0,
+             dt:         float = 1.0 / WING_CONTROL_HZ) -> Dict[str, int]:
         """
-        Run terrain classification on a camera frame.
-        Automatically swaps DMP profile if terrain changes.
+        Full control cycle at 200 Hz.
 
         Args:
-            frame_bgr: current camera frame
+            frame_bgr:   BGR camera frame for terrain CNN (None = skip)
+            detections:  YOLOv8 bbox list [(x1,y1,x2,y2,...), ...]
+            imu_accel:   turbulence from IMU (m/s²) → CPG perturbation
+            dt:          timestep (s)
 
         Returns:
-            (terrain_name, confidence)
+            {channel_name: pwm_µs}
         """
-        self._ensure_terrain_classifier()
-        if self._terrain_clf is None:
-            return self.current_terrain, 0.0
+        if self._cpg is None or self._actuator is None:
+            return {}
 
-        terrain, conf = self._terrain_clf.update(frame_bgr)
-        if self._terrain_clf.terrain_changed:
-            self.swap_dmp_profile(terrain)
+        self._tick_count += 1
 
-        self._terrain_log.append({
-            "terrain": terrain,
-            "conf":    conf,
-        })
+        # Phase 2: terrain classification at 5 Hz
+        if frame_bgr is not None:
+            self._ensure_terrain_classifier()
+            if self._terrain_clf is not None:
+                terrain, _ = self._terrain_clf.update(frame_bgr)
+                if self._terrain_clf.terrain_changed:
+                    self.swap_dmp_profile(terrain)
 
-        return terrain, conf
+        # Target errors from detections
+        err_x, err_y = self._compute_target_errors(detections)
 
-    # ── Wing Command Generation ───────────────────────────────────────────
+        # Mode selection from mission state
+        self.set_mode(self._select_mode(detections))
 
-    def get_wing_commands(self, dt: float) -> Tuple[float, float]:
+        # Yaw tracking (outside CPG — CPG handles roll/pitch only)
+        if self.target_locked:
+            self.yaw_cmd = float(np.clip(0.15 * err_x, -1.0, 1.0))
+
+        # Phase 3: CPG step
+        cpg_out = self._cpg.step(
+            dt=dt,
+            target_err_x=err_x,
+            target_err_y=err_y,
+            turbulence=float(imu_accel) * 0.05,
+        )
+        self._last_cpg_output = cpg_out
+
+        # Actuator layer → PWM
+        pwm = self._actuator.update(cpg_output=cpg_out,
+                                     yaw_cmd=self.yaw_cmd,
+                                     dt=dt)
+        self._last_pwm = pwm
+        return pwm
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Avoidance
+    # ─────────────────────────────────────────────────────────────────────
+
+    def avoid_tick(self,
+                   threat_detections: List,
+                   dt: float = 1.0 / WING_CONTROL_HZ) -> Dict[str, int]:
         """
-        Get left/right wing angle commands for current timestep.
-        Returns (0.0, 0.0) if no DMP profile is loaded.
-
-        Call at 200 Hz from the servo control loop.
+        Avoidance maneuver tick — CPG drives escape climb.
+        Replaces old avoid_and_monitor().
         """
-        if self._wing_gen is None:
-            return 0.0, 0.0
-        left, right = self._wing_gen.step(dt)
-        self._wing_log.append((left, right))
-        return left, right
+        if self._cpg is None or self._actuator is None:
+            return {}
 
-    def set_flight_mode(self, mode: str) -> None:
-        """Set wing-beat mode: 'cruise', 'soar', 'burst', 'landing'."""
-        if self._wing_gen:
-            self._wing_gen.set_mode(mode)
-            print(f"[Brain] Flight mode → {mode}")
+        self.set_mode("avoidance")
 
-    # ── Existing Control Logic (unchanged) ───────────────────────────────
+        if not threat_detections:
+            return self.tick(None, [], dt=dt)
 
-    def process_detections(self, detections: list,
-                           frame_w: int = FRAME_W,
-                           frame_h: int = FRAME_H) -> dict:
-        """
-        Process YOLOv8 detections → roll/pitch/yaw/throttle commands.
-        (Existing logic — Phase 1/2 do not modify this path.)
+        cxs     = [(d[0]+d[2])/2 for d in threat_detections]
+        err_x   = (float(np.mean(cxs)) - FRAME_W / 2.0) / (FRAME_W / 2.0)
+        self.yaw_cmd = float(np.clip(0.3 * err_x, -1.0, 1.0))
 
-        Returns dict of control commands.
-        """
+        cpg_out = self._cpg.step(dt=dt,
+                                  target_err_x=err_x * 0.2,
+                                  target_err_y=-0.9,      # max climb
+                                  turbulence=0.0)
+        self._last_cpg_output = cpg_out
+        pwm = self._actuator.update(cpg_output=cpg_out,
+                                     yaw_cmd=self.yaw_cmd,
+                                     dt=dt)
+        self._last_pwm = pwm
+        return pwm
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Failsafe
+    # ─────────────────────────────────────────────────────────────────────
+
+    def failsafe_pwm(self) -> Dict[str, int]:
+        if self._actuator:
+            return self._actuator.failsafe()
+        return {}
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Internal helpers
+    # ─────────────────────────────────────────────────────────────────────
+
+    def _compute_target_errors(self,
+                               detections: List) -> Tuple[float, float]:
         if not detections:
             self.target_locked = False
-            return self._hover_commands()
-
-        # Find largest detection (closest target)
-        best = max(detections, key=lambda d: (d[2]-d[0]) * (d[3]-d[1]))
+            return 0.0, 0.0
+        best  = max(detections, key=lambda d: (d[2]-d[0]) * (d[3]-d[1]))
         x1, y1, x2, y2 = best[:4]
-        cx = (x1 + x2) / 2
-        cy = (y1 + y2) / 2
-        self.target_box    = best
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
         self.target_locked = True
+        return (float((cx - FRAME_W/2.0) / (FRAME_W/2.0)),
+                float((cy - FRAME_H/2.0) / (FRAME_H/2.0)))
 
-        # Error from frame center (normalized -1 to 1)
-        err_x = (cx - frame_w / 2) / (frame_w / 2)
-        err_y = (cy - frame_h / 2) / (frame_h / 2)
+    def _select_mode(self, detections: List) -> str:
+        if not detections:
+            return "soar"
+        best = max(detections, key=lambda d: (d[2]-d[0]) * (d[3]-d[1]))
+        area_frac = ((best[2]-best[0]) * (best[3]-best[1])
+                     / (FRAME_W * FRAME_H))
+        return "burst" if area_frac > 0.25 else "cruise"
 
-        # Proportional control
-        self.roll  = float(np.clip( 0.4 * err_x, -1, 1))
-        self.pitch = float(np.clip(-0.3 * err_y, -1, 1))
-        self.throttle = THROTTLE_CRUISE
+    # ─────────────────────────────────────────────────────────────────────
+    # Telemetry
+    # ─────────────────────────────────────────────────────────────────────
 
-        return {
-            "roll":     self.roll,
-            "pitch":    self.pitch,
-            "yaw":      self.yaw,
-            "throttle": self.throttle,
+    def status(self) -> dict:
+        s = {
+            "tick":          self._tick_count,
+            "species":       self.current_species,
+            "terrain":       self.current_terrain,
+            "mode":          self.current_mode,
+            "target_locked": self.target_locked,
+            "yaw_cmd":       round(self.yaw_cmd, 4),
         }
-
-    def avoid_and_monitor(self, threat_detections: list) -> dict:
-        """
-        Multi-object avoidance — climb away, keep camera on cluster.
-        (Fixed version from Phase 0 bug fixes.)
-        """
-        if not threat_detections:
-            return self._hover_commands()
-
-        # Centroid of all threats
-        cxs = [(d[0]+d[2])/2 for d in threat_detections]
-        cys = [(d[1]+d[3])/2 for d in threat_detections]
-        mean_cx = float(np.mean(cxs))
-
-        err_x = (mean_cx - FRAME_W / 2) / (FRAME_W / 2)
-        self.yaw    = float(np.clip(0.3 * err_x, -1, 1))  # keep camera on cluster
-        self.roll   = 0.0                                   # no lateral drift
-        self.pitch  = -0.6                                  # nose up → climb
-        self.throttle = THROTTLE_RETREAT                    # full power away
-        self.set_flight_mode("burst")
-
-        return {
-            "roll": self.roll, "pitch": self.pitch,
-            "yaw": self.yaw,   "throttle": self.throttle,
-        }
-
-    def _hover_commands(self) -> dict:
-        self.throttle = THROTTLE_SAFE
-        self.roll = self.pitch = 0.0
-        self.set_flight_mode("soar")
-        return {"roll": 0.0, "pitch": 0.0,
-                "yaw": self.yaw, "throttle": self.throttle}
-
-    # ── Telemetry ─────────────────────────────────────────────────────────
-
-    def terrain_status(self) -> dict:
-        """Return current terrain + DMP status for logging."""
-        status = {
-            "terrain":  self.current_terrain,
-            "species":  self.current_species,
-            "dmp_loaded": self._wing_gen is not None,
-        }
-        if self._wing_gen:
-            status["flap_freq_hz"] = self._wing_gen.flap_freq_hz
-            status["flight_mode"]  = self._wing_gen.current_mode
+        if self._cpg:
+            s["cpg"] = self._cpg.state_dict()
+        if self._actuator:
+            s["actuator"] = self._actuator.status_dict()
         if self._terrain_clf:
-            status.update(self._terrain_clf.status_dict())
-        return status
+            s["terrain_cnn"] = self._terrain_clf.status_dict()
+        return s
+
+    # Backward compat
+    def terrain_status(self) -> dict:
+        return self.status()
