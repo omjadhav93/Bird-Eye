@@ -32,10 +32,9 @@ from typing import Callable, Optional
 
 from .protocol import (
     MsgType, build_packet, parse_packet,
-    pack_heartbeat, unpack_heartbeat,
+    unpack_heartbeat,
     pack_zone,
-    pack_ack, unpack_ack,
-    pack_discovery, unpack_discovery,
+    pack_discovery,
 )
 from .crypto import encrypt, decrypt
 
@@ -46,7 +45,6 @@ HEARTBEAT_INTERVAL = 1.0    # expected interval between bird heartbeats
 DEAD_THRESHOLD     = 5      # missed heartbeats before a bird is marked dead
 
 MESH_PORT          = 6001
-BROADCAST_ADDR     = '255.255.255.255'
 MAX_PACKET         = 65535
 
 BASE_ID            = 0      # base station always uses ID 0
