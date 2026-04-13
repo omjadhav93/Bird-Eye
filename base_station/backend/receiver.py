@@ -1,27 +1,26 @@
+import asyncio
+import base64
+import json
 import socket
 import cv2
 import struct
 import numpy as np
 import subprocess
 import threading
-import os
+import time
 import imageio_ffmpeg
+import websockets
 from Crypto.Cipher import AES
 
-# ── Import shared key (BUG FIX #4) ───────────────────────────
-# KEY is now defined in ONE place. See streaming/keys.py.
-# Previously the key was duplicated here and in encoder.py —
-# changing it in one place had no effect, making encryption appear broken.
-from base_station.keys import AES_KEY
-
-PORT             = 6000
-MAX_DATAGRAM_SIZE = 65536
-
-# BUG FIX #5: frame size must match encoder's width×height.
-# Hardcoding 640×480 here is fine only if you never change config.py.
-# Import from the shared config so it stays in sync automatically.
+from base_station.backend.keys import AES_KEY
 from control.config import FRAME_W, FRAME_H
+
+UDP_PORT = 6000
+MAX_DATAGRAM_SIZE = 65536
 FRAME_SIZE = FRAME_W * FRAME_H * 3
+WS_HOST = "127.0.0.1"
+WS_PORT = 8765
+WS_PATH = "/ws/live"
 
 
 def decrypt_chunk(data: bytes) -> bytes:
@@ -47,12 +46,19 @@ class VideoSession:
         self.ident            = ident
         self.expected_seq_num = 0
         self.buffer: dict     = {}
-        self.max_buffer_size  = 50
+        self.max_buffer_size  = 200    # raised: 50 was too small for 32KB chunks at 20fps
         self.latest_frame     = None
+        self.frame_index      = 0
 
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         self.ffmpeg = subprocess.Popen([
             ffmpeg_exe,
+            # Explicitly declare the container format so FFmpeg does not
+            # probe/guess mid-stream — probing on a live pipe can consume
+            # several seconds of data before decoding begins, effectively
+            # stalling the first frames and causing an initial burst of
+            # buffer overflows on the sender side.
+            '-f', 'mpegts',
             '-i', 'pipe:0',
             '-f', 'rawvideo',
             '-pix_fmt', 'bgr24',
@@ -73,6 +79,7 @@ class VideoSession:
                 frame = np.frombuffer(raw_frame, np.uint8).reshape(
                     (FRAME_H, FRAME_W, 3))                   # BUG FIX #5
                 self.latest_frame = frame
+                self.frame_index += 1
             except Exception:
                 pass
 
@@ -106,12 +113,13 @@ class VideoSession:
 # ── Session registry ──────────────────────────────────────────
 sessions: dict       = {}
 sessions_lock        = threading.Lock()
+connected_clients = set()
 
 
 def network_loop() -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("0.0.0.0", PORT))
-    print(f"[Base Station] Listening for encrypted streams on UDP :{PORT} …")
+    sock.bind(("0.0.0.0", UDP_PORT))
+    print(f"[Base Station] Listening for encrypted streams on UDP :{UDP_PORT} …")
 
     first_packet = True
 
@@ -135,11 +143,9 @@ def network_loop() -> None:
             # Fix: key sessions by IP only.  If you need to support multiple
             # genuine senders from the same machine, use a fixed logical ID
             # embedded in the packet header instead.
-            ident = addr[0]
-
             # Minimum: 8B seq_num + 12B nonce + 16B tag = 36 bytes
             if len(packet) < 38:
-                print(f"[NET] Dropped short packet from {ident} ({len(packet)}B)")
+                print(f"[NET] Dropped short packet from {addr[0]} ({len(packet)}B)")
                 continue
 
             sender_id, seq_num = struct.unpack('!HQ', packet[:10])
@@ -163,18 +169,75 @@ def network_loop() -> None:
             print(f"[NET FATAL] {e}")
 
 
+async def websocket_handler(websocket) -> None:
+    path = getattr(getattr(websocket, "request", None), "path", "")
+    if path != WS_PATH:
+        await websocket.close(code=1008, reason="Unsupported websocket path")
+        return
+
+    connected_clients.add(websocket)
+    print(f"[WS] Client connected ({len(connected_clients)} active)")
+    try:
+        await websocket.wait_closed()
+    finally:
+        connected_clients.discard(websocket)
+        print(f"[WS] Client disconnected ({len(connected_clients)} active)")
+
+
+async def broadcast_frames() -> None:
+    last_sent: dict[str, int] = {}
+    while True:
+        if not connected_clients:
+            await asyncio.sleep(0.15)
+            continue
+
+        outbound_messages: list[str] = []
+        with sessions_lock:
+            for ident, session in sessions.items():
+                if session.latest_frame is None:
+                    continue
+                if last_sent.get(ident) == session.frame_index:
+                    continue
+
+                ok, jpeg = cv2.imencode(".jpg", session.latest_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if not ok:
+                    continue
+
+                payload = {
+                    "type": "frame",
+                    "birdId": ident,
+                    "status": "TRACKING",
+                    "jpegBase64": base64.b64encode(jpeg.tobytes()).decode("ascii"),
+                }
+                outbound_messages.append(json.dumps(payload))
+                last_sent[ident] = session.frame_index
+
+        if outbound_messages:
+            dead_clients = set()
+            for client in list(connected_clients):
+                try:
+                    for message in outbound_messages:
+                        await client.send(message)
+                except Exception:
+                    dead_clients.add(client)
+            for client in dead_clients:
+                connected_clients.discard(client)
+
+        await asyncio.sleep(0.033)   # ~30 fps cap — prevents receiver lagging behind 20 fps sender
+
+
+async def websocket_main() -> None:
+    async with websockets.serve(websocket_handler, WS_HOST, WS_PORT, max_size=2_000_000):
+        print(f"[WS] Live feed websocket ready at ws://{WS_HOST}:{WS_PORT}{WS_PATH}")
+        await broadcast_frames()
+
+
 net_thread = threading.Thread(target=network_loop, daemon=True)
 net_thread.start()
 
-print("[Base Station] GUI engine started. Press ESC to quit.")
-while True:
-    try:
-        with sessions_lock:
-            for ident, session in sessions.items():
-                if session.latest_frame is not None:
-                    cv2.imshow(f"Bird Camera — {ident}", session.latest_frame)
-
-        if cv2.waitKey(1) == 27:
-            os._exit(0)
-    except KeyboardInterrupt:
-        break
+print("[Base Station] Receiver started with local dashboard websocket bridge.")
+try:
+    asyncio.run(websocket_main())
+except KeyboardInterrupt:
+    print("\n[Base Station] Receiver stopped.")
+    time.sleep(0.1)

@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+:root {
+  --background: #0b0f12;
+  --foreground: #cfeff8;
+  --border: #00000026;
+  --input: #0f1518;
+  --primary: #06aed5;
+  --primary-foreground: #001219;
+  --secondary: #053f31;
+  --secondary-foreground: #beead9;
+  --muted: #0b1214;
+  --muted-foreground: #7b8c90;
+  --success: #1b7a3a;
+  --success-foreground: #dff8e6;
+  --accent: #10ffb0;
+  --accent-foreground: #001e14;
+  --destructive: #d64545;
+  --destructive-foreground: #2b0b0b;
+  --warning: #e6b800;
+  --warning-foreground: #2b2000;
+  --card: #0e1417;
+  --card-foreground: #bfdde6;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+/* ── Leaflet dark-theme overrides ────────────────────────────────────── */
+
+/* Attribution bar */
+.leaflet-control-attribution {
+  background: rgba(0, 0, 0, 0.55) !important;
+  color: #4a5568 !important;
+  font-size: 9px !important;
+  backdrop-filter: blur(4px);
+}
+.leaflet-control-attribution a { color: #718096 !important; }
+
+/* Node tooltips */
+.leaflet-tooltip.swarm-tooltip {
+  background: rgba(14, 20, 23, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  color: #cfeff8;
+  padding: 2px 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(6px);
+}
+.leaflet-tooltip.swarm-tooltip::before { display: none; }
