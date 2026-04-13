@@ -2,16 +2,26 @@
 # mesh_main.py
 #
 # Entry point for a BIRD process.
-# Starts the mesh node, joins the swarm, and (if elected leader)
-# runs the formation commander when the base sends an area spec.
+# Starts the mesh node, joins the swarm, participates in leader election,
+# and waits idle until the BASE station sends an area spec to the leader.
+#
+# Flow
+# ────
+#   1. All birds start and broadcast heartbeats.
+#   2. Leader election runs automatically (or forced with --leader).
+#   3. Birds hover / hold position.
+#   4. Base station sends ZONE_ASSIGN(is_area_spec=True) to the leader.
+#   5. Leader's on_zone_received fires → calls commander.plan_and_deploy().
+#   6. Leader unicasts individual zones to each follower.
+#   7. Followers' on_zone_received fires → fly to assigned zone.
 #
 # Run on each bird:
-#   python mesh_main.py --id 1
-#   python mesh_main.py --id 2
+#   python -m mesh_main --id 1
+#   python -m mesh_main --id 2
 #   ...
 #
 # Run on base station (separate terminal):
-#   python base_mesh.py
+#   python -m base_station.base_mesh
 # ─────────────────────────────────────────────────────────────
 
 import argparse
@@ -51,18 +61,6 @@ def set_location(lat: float, lon: float, alt: float) -> None:
         _gps['alt'] = alt
 
 
-# ── Zone callback ───────────────────────────────────────────────
-
-def on_zone_received(zone: dict) -> None:
-    """
-    Called (on any bird) when a ZONE_ASSIGN message is processed.
-    In production: forward to the flight controller to programme waypoints.
-    """
-    print(f"\n[BIRD] ✈ Zone assigned → {json.dumps(zone, indent=2)}\n")
-    # TODO: convert zone waypoints → MAVLink SET_POSITION_TARGET_GLOBAL_INT
-    #       and push to flight controller via pymavlink
-
-
 # ── Main ────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -76,10 +74,43 @@ def main() -> None:
 
     set_location(args.lat, args.lon, args.alt)
 
+    # ── Callbacks (closures so they capture node + commander) ───
+
+    def on_zone_received(zone: dict) -> None:
+        """
+        Called when a ZONE_ASSIGN arrives addressed to this bird.
+
+        Two cases:
+          • is_area_spec=True  → the base sent the overall area to the leader.
+                                 Leader splits it among all birds.
+          • normal zone        → follower received its individual flight zone.
+                                 Forward to flight controller.
+        """
+        if zone.get('is_area_spec') and node.is_leader:
+            print(f"\n[Bird-{args.id}] 📡 Area spec received from base. Planning formation …")
+            commander.plan_and_deploy(zone)
+        else:
+            print(f"\n[Bird-{args.id}] ✈ Zone assigned → {json.dumps(zone, indent=2)}\n")
+            # TODO: convert zone waypoints → MAVLink SET_POSITION_TARGET_GLOBAL_INT
+            #       and push to flight controller via pymavlink
+
+    def on_direct_received(sender_id: int, data: bytes) -> None:
+        """
+        Called when another bird sends a unicast DIRECT_MSG to this bird.
+        """
+        try:
+            text = data.decode('utf-8')
+        except UnicodeDecodeError:
+            text = data.hex()
+        print(f"\n[Bird-{args.id}] 📨 Direct msg from Bird-{sender_id}: {text}\n")
+
+    # ── Node setup ──────────────────────────────────────────────
+
     node = MeshNode(
         bird_id        = args.id,
         get_location   = get_location,
         on_zone_assign = on_zone_received,
+        on_direct_msg  = on_direct_received,
     )
     node.start()
 
@@ -91,26 +122,10 @@ def main() -> None:
 
     commander = FormationCommander(node)
 
-    print(f"\n[Bird-{args.id}] Mesh node running. Waiting for formation orders …")
-    print( "  (In production, base station sends area spec via ZONE_ASSIGN message.)")
+    print(f"\n[Bird-{args.id}] Mesh node up. Holding position — waiting for base area spec …")
     print( "  Press Ctrl+C to quit.\n")
 
-    # ── Demo: if forced leader, deploy a test formation after 5 s ──
-    if args.leader:
-        time.sleep(5)
-        alive = node.get_peers()
-        print(f"[Bird-{args.id}] Alive peers: {[p.bird_id for p in alive]}")
-
-        # Example circular area spec (adjust to real AO)
-        area_spec = {
-            "shape"     : "circle",
-            "center_lat": args.lat,
-            "center_lon": args.lon,
-            "radius_m"  : 1000.0,
-            "offset_deg": 0.0,
-        }
-        commander.plan_and_deploy(area_spec)
-
+    # ── Idle loop — all formation action is event-driven ────────
     try:
         while True:
             time.sleep(1)

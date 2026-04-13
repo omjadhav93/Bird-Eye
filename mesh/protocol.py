@@ -13,6 +13,7 @@
 #   ACK             (2)  → follower → leader: zone received OK
 #   LEADER_ELECT    (3)  → broadcast: I am the new leader
 #   MESH_DISCOVERY  (4)  → broadcast: I exist, here is my ID
+#   DIRECT_MSG      (5)  → bird → bird: unicast payload with target_id header
 # ─────────────────────────────────────────────────────────────
 
 import struct
@@ -28,6 +29,7 @@ class MsgType(IntEnum):
     ACK            = 2
     LEADER_ELECT   = 3
     MESH_DISCOVERY = 4
+    DIRECT_MSG     = 5
 
 
 # ── Payload packers / unpackers ────────────────────────────────
@@ -48,6 +50,10 @@ _LE_FMT  = '!H'
 
 # MESH_DISCOVERY payload  (2 bytes) — u16 bird_id
 _MD_FMT  = '!H'
+
+# DIRECT_MSG payload  — u16 target_id + u16 data_len + data bytes
+# Encrypted again inside with a per-session key (see mesh/crypto.py)
+_DM_HDR_FMT = '!HH'   # target_id, data_len
 
 
 def _crc16(data: bytes) -> int:
@@ -142,3 +148,15 @@ def pack_discovery(bird_id: int) -> bytes:
 
 def unpack_discovery(payload: bytes) -> int:
     return struct.unpack(_MD_FMT, payload)[0]
+
+
+def pack_direct_msg(target_id: int, data: bytes) -> bytes:
+    """Pack a unicast direct message payload: [target_id u16][data_len u16][data]"""
+    return struct.pack(_DM_HDR_FMT, target_id, len(data)) + data
+
+
+def unpack_direct_msg(payload: bytes) -> tuple[int, bytes]:
+    """Unpack a DIRECT_MSG payload.  Returns (target_id, data)."""
+    target_id, data_len = struct.unpack(_DM_HDR_FMT, payload[:4])
+    data = payload[4:4 + data_len]
+    return target_id, data
