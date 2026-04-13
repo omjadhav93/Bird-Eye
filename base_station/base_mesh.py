@@ -12,10 +12,7 @@ import time
 import json
 import threading
 
-from mesh.node import MeshNode
-from mesh.protocol import MsgType, build_packet, pack_zone
-from mesh.crypto import encrypt
-import socket
+from base_station.mesh.node import BaseStationNode
 
 logging.basicConfig(
     level  = logging.INFO,
@@ -27,20 +24,10 @@ BASE_ID   = 0          # base station is always ID 0
 MESH_PORT = 6001
 
 
-def get_location() -> tuple[float, float, float]:
-    # Base station is fixed on the ground
-    return 28.6139, 77.2090, 0.0
-
-
-def on_zone_received(zone: dict) -> None:
-    # Base shouldn't receive zone assignments; log if it does
-    print(f"[BASE] Unexpected zone received: {zone}")
-
-
-def send_area_spec_to_leader(node: MeshNode, area_spec: dict) -> None:
+def send_area_spec_to_leader(node: BaseStationNode, area_spec: dict) -> bool:
     """
-    Find the current leader and send it the surveillance area spec.
-    The leader will then divide and distribute zones to all followers.
+    Try to send the surveillance area spec to the current leader.
+    Returns True if sent, False if no leader is known yet.
 
     The area spec is wrapped in a ZONE_ASSIGN with target_id = leader_id
     and a special 'is_area_spec': True flag so the leader knows to run
@@ -48,21 +35,30 @@ def send_area_spec_to_leader(node: MeshNode, area_spec: dict) -> None:
     """
     leader_id = node.leader_id
     if leader_id is None:
-        print("[BASE] No leader elected yet. Waiting …")
-        return
+        print("[BASE] No leader elected yet. Will retry …")
+        return False
 
     payload = {'target_id': leader_id, 'is_area_spec': True, **area_spec}
     node.send_zone(leader_id, payload)
     print(f"[BASE] Area spec sent to leader Bird-{leader_id}")
+    return True
+
+
+def _deploy_when_ready(node: BaseStationNode, area_spec: dict,
+                       initial_delay: float = 20.0, retry_interval: float = 5.0) -> None:
+    """
+    Background thread: wait initial_delay seconds, then retry every
+    retry_interval seconds until the area spec is successfully delivered.
+    """
+    time.sleep(initial_delay)
+    while True:
+        if send_area_spec_to_leader(node, area_spec):
+            break
+        time.sleep(retry_interval)
 
 
 def main() -> None:
-    node = MeshNode(
-        bird_id        = BASE_ID,
-        get_location   = get_location,
-        on_zone_assign = on_zone_received,
-        is_base        = True,
-    )
+    node = BaseStationNode()
     node.start()
     print("[BASE] Base station mesh node running.")
     print("[BASE] Monitoring swarm …\n")
@@ -99,8 +95,15 @@ def main() -> None:
     print(f"[BASE] Leader: Bird-{node.leader_id}")
     print(f"[BASE] Deploying area spec: {json.dumps(area_spec, indent=2)}\n")
 
-    # Send area spec after 20 seconds without blocking the swarm status loop below
-    threading.Timer(20.0, send_area_spec_to_leader, args=[node, area_spec]).start()
+    # Deploy area spec: wait 20s for the swarm to settle, then retry every 5s
+    # until a leader is known and the spec is accepted.
+    threading.Thread(
+        target=_deploy_when_ready,
+        args=[node, area_spec],
+        kwargs={'initial_delay': 20.0, 'retry_interval': 5.0},
+        daemon=True,
+        name='base-deploy',
+    ).start()
 
     try:
         while True:
