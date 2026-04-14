@@ -7,25 +7,24 @@ import threading
 import whisper
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-# ==============================
-# IMPORT EXISTING SYSTEM
-# ==============================
-from control.brain import Brain   # YOUR EXISTING FILE
+from control.brain import Brain
 
 
 # ==============================
 # CONFIG
 # ==============================
 EDGE_IP = "127.0.0.1"
-PORT = 6000
+PORT = 6001
+TELEMETRY_PORT = 7001
 CONTROL_FREQ = 200
 CONF_THRESHOLD = 0.75
 
-KEY = AESGCM.generate_key(bit_length=256)
+# ⚠️ MUST BE SAME ON BOTH SIDES
+KEY = b'12345678901234567890123456789012'
 
 
 # ==============================
-# SPEECH TO TEXT
+# STT
 # ==============================
 class STT:
     def __init__(self):
@@ -37,7 +36,7 @@ class STT:
 
 
 # ==============================
-# COMMAND PARSER (STRICT)
+# PARSER
 # ==============================
 class CommandParser:
     MAP = {
@@ -53,9 +52,9 @@ class CommandParser:
 
     def parse(self, text):
         text = text.lower()
-        for phrase, cmd in self.MAP.items():
-            if phrase in text:
-                return cmd
+        for k, v in self.MAP.items():
+            if k in text:
+                return v
         return None
 
 
@@ -63,10 +62,8 @@ class CommandParser:
 # VALIDATOR
 # ==============================
 class Validator:
-    def validate(self, cmd, confidence):
-        if cmd is None:
-            return False
-        return confidence >= CONF_THRESHOLD
+    def validate(self, cmd, conf):
+        return cmd is not None and conf >= CONF_THRESHOLD
 
 
 # ==============================
@@ -95,52 +92,55 @@ class BehaviorEngine:
         self.brain = brain
         self.state = "IDLE"
 
-    def update(self, command):
-        if command == "TAKEOFF":
-            self.state = "FLIGHT"
+    def update(self, cmd):
+        self.state = cmd
+
+        if cmd == "TAKEOFF":
             self.brain.set_mode("burst")
 
-        elif command == "LAND":
-            self.state = "LANDING"
+        elif cmd == "LAND":
             self.brain.set_mode("landing")
 
-        elif command == "TRACK_TARGET":
-            self.state = "TRACK"
+        elif cmd == "TRACK_TARGET":
             self.brain.set_mode("burst")
 
-        elif command == "STOP_TRACKING":
-            self.state = "SCAN"
+        elif cmd in ["STOP_TRACKING", "START_SCAN"]:
             self.brain.set_mode("cruise")
 
-        elif command == "RETURN_HOME":
-            self.state = "RETURN"
-            self.brain.set_mode("cruise")
-
-        elif command == "START_SCAN":
-            self.state = "SCAN"
-            self.brain.set_mode("cruise")
-
-        elif command == "HOLD":
-            self.state = "HOLD"
+        elif cmd == "HOLD":
             self.brain.set_mode("soar")
 
-        elif command == "EMERGENCY":
-            self.state = "FAILSAFE"
+        elif cmd == "RETURN_HOME":
+            self.brain.set_mode("cruise")
 
-    def override(self, detections):
-        if self.state == "HOLD":
-            return []
-        return detections
+        elif cmd == "EMERGENCY":
+            print("[FAILSAFE TRIGGERED]")
 
 
 # ==============================
-# COMMAND SERVER (EDGE SIDE)
+# TELEMETRY (FIXED)
+# ==============================
+class TelemetrySender:
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def send(self, state, pwm):
+        data = {
+            "state": state,
+            "pwm": pwm,
+            "timestamp": time.time()
+        }
+        self.sock.sendto(json.dumps(data).encode(), ("127.0.0.1", TELEMETRY_PORT))
+
+
+# ==============================
+# COMMAND RECEIVER
 # ==============================
 class CommandReceiver(threading.Thread):
-    def __init__(self, secure, shared_state):
+    def __init__(self, secure, shared):
         super().__init__(daemon=True)
         self.secure = secure
-        self.shared_state = shared_state
+        self.shared = shared
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("0.0.0.0", PORT))
@@ -150,58 +150,24 @@ class CommandReceiver(threading.Thread):
             try:
                 data, _ = self.sock.recvfrom(4096)
                 payload = self.secure.decrypt(data)
-                cmd = payload["command"]
 
-                self.shared_state["command"] = cmd
-                print("[RECEIVED CMD]", cmd)
+                self.shared["command"] = payload["command"]
+                print("[CMD RECEIVED]", payload["command"])
 
             except Exception as e:
-                pass
+                print("[CMD ERROR]", e)
 
 
 # ==============================
-# VOICE SENDER (BASE SIDE)
-# ==============================
-class VoiceSender(threading.Thread):
-    def __init__(self, secure):
-        super().__init__(daemon=True)
-
-        self.secure = secure
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-        self.stt = STT()
-        self.parser = CommandParser()
-        self.validator = Validator()
-
-    def run(self):
-        while True:
-            try:
-                text, conf = self.stt.transcribe("command.wav")
-
-                cmd = self.parser.parse(text)
-
-                if self.validator.validate(cmd, conf):
-                    payload = self.secure.encrypt({"command": cmd})
-                    self.sock.sendto(payload, (EDGE_IP, PORT))
-
-                    print("[SENT CMD]", cmd)
-
-                time.sleep(2)
-
-            except:
-                pass
-
-
-# ==============================
-# REAL-TIME CONTROL LOOP
+# CONTROL LOOP (REAL-TIME SAFE)
 # ==============================
 class ControlLoop(threading.Thread):
-    def __init__(self, brain, behavior, shared_state):
+    def __init__(self, brain, behavior, shared):
         super().__init__(daemon=True)
-
         self.brain = brain
         self.behavior = behavior
-        self.shared_state = shared_state
+        self.shared = shared
+        self.telemetry = TelemetrySender()
 
     def run(self):
         dt = 1.0 / CONTROL_FREQ
@@ -209,57 +175,39 @@ class ControlLoop(threading.Thread):
         while True:
             start = time.time()
 
-            # 1. Handle command
-            cmd = self.shared_state.get("command", None)
+            # Handle command
+            cmd = self.shared.get("command")
             if cmd:
                 self.behavior.update(cmd)
-                self.shared_state["command"] = None
+                self.shared["command"] = None
 
-            # 2. Sensor Inputs (replace later)
-            frame = None
-            detections = []
-            imu = 0.0
+            # Core brain
+            pwm = self.brain.tick(None, [], 0.0, dt)
 
-            # 3. Behavior override
-            detections = self.behavior.override(detections)
+            # Send telemetry
+            self.telemetry.send(self.behavior.state, pwm)
 
-            # 4. CORE BRAIN LOOP (UNCHANGED)
-            pwm = self.brain.tick(frame, detections, imu, dt)
+            print("[STATE]", self.behavior.state, "[PWM]", pwm)
 
-            # 5. Output (replace with MAVLink later)
-            print("[PWM]", pwm)
-
-            # 6. Maintain 200Hz
-            elapsed = time.time() - start
-            time.sleep(max(0, dt - elapsed))
+            # Maintain real-time loop
+            time.sleep(max(0, dt - (time.time() - start)))
 
 
 # ==============================
-# MAIN SYSTEM
+# MAIN
 # ==============================
 def main():
+    shared = {"command": None}
 
-    # Shared memory (simple, fast)
-    shared_state = {"command": None}
-
-    # Core components
     brain = Brain()
     behavior = BehaviorEngine(brain)
     secure = SecureChannel(KEY)
 
-    # Threads
-    receiver = CommandReceiver(secure, shared_state)
-    control = ControlLoop(brain, behavior, shared_state)
-    voice = VoiceSender(secure)
+    CommandReceiver(secure, shared).start()
+    ControlLoop(brain, behavior, shared).start()
 
-    # Start system
-    receiver.start()
-    control.start()
-    voice.start()
-
-    receiver.join()
-    control.join()
-    voice.join()
+    while True:
+        time.sleep(1)
 
 
 if __name__ == "__main__":

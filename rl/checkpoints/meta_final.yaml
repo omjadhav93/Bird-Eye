@@ -1,0 +1,7 @@
+adam_t: 5600
+clip_eps: 0.2
+gamma: 0.99
+lam: 0.95
+lr: 0.0003
+n_epochs: 4
+n_updates: 200

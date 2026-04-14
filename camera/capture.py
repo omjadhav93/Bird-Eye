@@ -4,7 +4,7 @@ import os
 
 class Camera:
 
-    def __init__(self, device=None):
+    def __init__(self, device="http://100.76.234.211:8080/video"):
         if device is None:
             device = os.path.join(os.path.dirname(__file__), "uri138.mp4")
         self.cap = cv2.VideoCapture(device)

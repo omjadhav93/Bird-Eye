@@ -2,6 +2,7 @@ import socket
 import cv2
 import struct
 import numpy as np
+import json  # ADD THIS
 import subprocess
 import threading
 import os
@@ -15,6 +16,8 @@ from Crypto.Cipher import AES
 from base_station.keys import AES_KEY
 
 PORT             = 6000
+TELEMETRY_PORT = 7001
+last_state = "UNKNOWN"
 MAX_DATAGRAM_SIZE = 65536
 
 # BUG FIX #5: frame size must match encoder's width×height.
@@ -163,8 +166,35 @@ def network_loop() -> None:
             print(f"[NET FATAL] {e}")
 
 
+
+
+def telemetry_loop():
+    global last_state
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", TELEMETRY_PORT))
+
+    print("[Telemetry] Listening on port 7001")
+
+    while True:
+        try:
+            data, _ = sock.recvfrom(4096)
+            msg = json.loads(data.decode())
+
+            last_state = msg.get("state", "UNKNOWN")
+
+            print(f"[TELEMETRY] State={last_state}")
+
+        except Exception as e:
+            print("[Telemetry Error]", e)
+
 net_thread = threading.Thread(target=network_loop, daemon=True)
 net_thread.start()
+
+
+telemetry_thread = threading.Thread(target=telemetry_loop, daemon=True)
+telemetry_thread.start()
+
 
 print("[Base Station] GUI engine started. Press ESC to quit.")
 while True:
@@ -172,7 +202,14 @@ while True:
         with sessions_lock:
             for ident, session in sessions.items():
                 if session.latest_frame is not None:
-                    cv2.imshow(f"Bird Camera — {ident}", session.latest_frame)
+                    frame = session.latest_frame.copy()
+
+                    cv2.putText(frame, f"State: {last_state}",
+                                (10, 30),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                1, (0, 255, 0), 2)
+
+                    cv2.imshow(f"Bird Camera — {ident}", frame)
 
         if cv2.waitKey(1) == 27:
             os._exit(0)
